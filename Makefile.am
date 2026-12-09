@@ -197,7 +197,8 @@ tools_nfctool_nfctool_CPPFLAGS = ${GLIB_CFLAGS} ${DBUS_CFLAGS} ${NETLINK_CFLAGS}
 
 tools_nciattach_SOURCES = tools/nciattach.c
 
-unit_tests = unit/test-ndef-parse unit/test-ndef-build unit/test-snep-read
+unit_tests = unit/test-ndef-parse unit/test-ndef-build unit/test-snep-read \
+		unit/test-type2-lock
 
 unit_test_ndef_parse_SOURCES = $(gdbus_sources) src/log.c src/dbus.c \
 					src/error.c src/agent.c \
@@ -217,6 +218,11 @@ unit_test_snep_read_SOURCES = $(gdbus_sources) src/log.c src/dbus.c \
 					unit/test-snep-read.c unit/test-utils.c \
 					unit/test-utils.h
 unit_test_snep_read_LDADD = ${GLIB_LIBS} ${DBUS_LIBS}
+
+unit_test_type2_lock_SOURCES = unit/test-type2-lock.c
+unit_test_type2_lock_CFLAGS = $(AM_CFLAGS) -ffunction-sections -fdata-sections
+unit_test_type2_lock_LDFLAGS = -Wl,--gc-sections
+unit_test_type2_lock_LDADD = ${GLIB_LIBS}
 
 check_PROGRAMS = $(unit_tests)
 
@@ -262,6 +268,7 @@ $(plugin_objects) \
 $(se_seeld_OBJECTS) \
 $(unit_test_ndef_parse_OBJECTS) \
 $(unit_test_ndef_build_OBJECTS) \
+$(unit_test_type2_lock_OBJECTS) \
 $(unit_test_snep-read_OBJECTS) \
 $(tools_nciattach_OBJECTS) \
 $(tools_snep_send_OBJECTS): $(local_headers)

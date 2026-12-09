@@ -34,6 +34,24 @@ Method		void Deactivate()
 					 org.neard.Error.InvalidArguments
 					 org.neard.Error.NotSupported
 
+Method		void MakeReadOnly()
+
+			Permanently protects the tag's NDEF memory from
+			further writes, preserving the existing message.
+			This operation cannot be undone. Supported initially
+			on NDEF-formatted static Type 2 tags and NTAG213,
+			NTAG215 and NTAG216 tags with a recognised lock layout.
+			Other tags may return NotSupported.
+
+			The tag must remain present until the method returns.
+			An error may leave the tag partially protected; retry
+			on the same tag to complete protection.
+
+			Possible Errors: org.neard.Error.NotSupported
+					 org.neard.Error.InProgress
+					 org.neard.Error.Failed
+					 org.neard.Error.OperationAborted
+
 Properties	string Type [readonly]
 
 			The NFC tag type.

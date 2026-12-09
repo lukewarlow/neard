@@ -628,6 +628,347 @@ out_err:
 	return err;
 }
 
+/*
+ * Permanent NDEF protection for static Type 2 tags and NTAG213/215/216.
+ * For dynamic layouts, use the standard lock layout where supported,
+ * otherwise identify the IC using GET_VERSION.
+ * NXP NTAG213_215_216 data sheet, sections 8.5.2 and 8.5.3.
+ */
+#define CMD_GET_VERSION 0x60
+#define STATIC_LOCK_PAGE 2
+
+struct t2_lock_layout {
+	uint8_t version_size;
+	uint8_t cc_size;
+	uint8_t page;
+	uint8_t mask[BLOCK_SIZE];
+};
+
+static const struct t2_lock_layout t2_lock_layouts[] = {
+	{ 0x0f, 0x12, 0x28, { 0xff, 0x0f, 0, 0 } },
+	{ 0x11, 0x3e, 0x82, { 0xff, 0x00, 0, 0 } },
+	{ 0x13, 0x6d, 0xe2, { 0xff, 0x3f, 0, 0 } },
+};
+
+enum t2_lock_step {
+	LOCK_VERSION,
+	LOCK_META,
+	LOCK_DYNAMIC_READ,
+	LOCK_DYNAMIC_WRITE,
+	LOCK_DYNAMIC_VERIFY,
+	LOCK_CC_WRITE,
+	LOCK_CC_VERIFY,
+	LOCK_STATIC_WRITE,
+	LOCK_STATIC_VERIFY,
+};
+
+static const char * const t2_lock_step_names[] = {
+	[LOCK_VERSION] = "GET_VERSION",
+	[LOCK_META] = "read metadata",
+	[LOCK_DYNAMIC_READ] = "read dynamic lock bytes",
+	[LOCK_DYNAMIC_WRITE] = "write dynamic lock bytes",
+	[LOCK_DYNAMIC_VERIFY] = "verify dynamic lock bytes",
+	[LOCK_CC_WRITE] = "write capability container",
+	[LOCK_CC_VERIFY] = "verify capability container",
+	[LOCK_STATIC_WRITE] = "write static lock bytes",
+	[LOCK_STATIC_VERIFY] = "verify static lock bytes",
+};
+
+struct t2_lock_cookie {
+	uint32_t adapter_idx;
+	uint32_t target_idx;
+	near_tag_io_cb cb;
+	enum t2_lock_step step;
+	const struct t2_lock_layout *layout;
+	uint8_t cc[BLOCK_SIZE];
+	bool static_locked;
+	bool versionless;
+};
+
+static int t2_lock_finish(int err, void *data)
+{
+	struct t2_lock_cookie *cookie = data;
+
+	if (err < 0)
+		near_error("MakeReadOnly: %s failed: %s (%d)",
+				t2_lock_step_names[cookie->step], strerror(-err), err);
+
+	cookie->cb(cookie->adapter_idx, cookie->target_idx, err);
+	g_free(cookie);
+
+	return err;
+}
+
+static int t2_lock_response(uint8_t *resp, int length, void *data);
+
+static int t2_lock_send(struct t2_lock_cookie *cookie, enum t2_lock_step step,
+			uint8_t page, const uint8_t *bytes)
+{
+	struct type2_cmd cmd = { .cmd = bytes ? CMD_WRITE : CMD_READ,
+				.block = page };
+	size_t len = CMD_READ_SIZE;
+
+	if (bytes) {
+		memcpy(cmd.data, bytes, BLOCK_SIZE);
+		len = sizeof(cmd);
+	}
+
+	cookie->step = step;
+	DBG("MakeReadOnly: %s (page 0x%02x)", t2_lock_step_names[step], page);
+	return near_adapter_send(cookie->adapter_idx, (uint8_t *)&cmd, len,
+				t2_lock_response, cookie, t2_lock_finish);
+}
+
+static bool t2_lock_bits_set(const uint8_t *bytes, const uint8_t *mask)
+{
+	return (bytes[0] & mask[0]) == mask[0] &&
+		(bytes[1] & mask[1]) == mask[1];
+}
+
+/*
+ * A 144-byte Type 2 data area has a default 12-bit dynamic lock area
+ * immediately after the data area. An explicit Lock Control TLV may
+ * override this. Only accept the NTAG213-compatible layout here.
+ */
+static bool t2_default_lock_layout(struct near_tag *tag)
+{
+	static const uint8_t lock_tlv[] = { 0xa0, 0x0c, 0x34 };
+	size_t length, offset = 0;
+	const uint8_t *data = near_tag_get_data(tag, &length);
+	bool found = false;
+
+	if (!data || length != 144)
+		return false;
+
+	while (offset < length) {
+		uint8_t type = data[offset++];
+		size_t size;
+
+		if (type == 0)
+			continue;
+
+		if (type == 3 || type == 0xfe)
+			return true;
+
+		if (offset >= length)
+			return false;
+
+		size = data[offset++];
+		if (size == 0xff || size > length - offset)
+			return false;
+
+		/* Do not infer layouts with reserved memory or multiple locks. */
+		if (type != 1 || found || size != sizeof(lock_tlv) ||
+				memcmp(data + offset, lock_tlv, sizeof(lock_tlv)))
+			return false;
+
+		found = true;
+		offset += size;
+	}
+
+	return false;
+}
+
+static int t2_lock_response(uint8_t *resp, int length, void *data)
+{
+	static const uint8_t version_prefix[] = { 0, 4, 4, 2, 1, 0 };
+	static const uint8_t static_lock[] = { 0, 0, 0xf8, 0xff };
+	struct t2_lock_cookie *cookie = data;
+	struct near_tag *tag;
+	const uint8_t *bytes;
+	unsigned int i;
+
+	DBG("MakeReadOnly: %s response length %d, header %d",
+			t2_lock_step_names[cookie->step], length,
+			length > 0 ? resp[0] : -1);
+
+	if (length < 0)
+		return t2_lock_finish(length, cookie);
+
+	tag = near_tag_get_tag(cookie->adapter_idx, cookie->target_idx);
+	if (!tag)
+		return t2_lock_finish(-ENOLINK, cookie);
+
+	if (length < NFC_HEADER_SIZE || resp[0] != 0)
+		return t2_lock_finish(cookie->step == LOCK_VERSION ?
+						-EOPNOTSUPP : -EIO, cookie);
+
+	bytes = resp + NFC_HEADER_SIZE;
+	length -= NFC_HEADER_SIZE;
+
+	switch (cookie->step) {
+	case LOCK_VERSION:
+		if (length != 8 || memcmp(bytes, version_prefix,
+					sizeof(version_prefix)) || bytes[7] != 3)
+			return t2_lock_finish(-EOPNOTSUPP, cookie);
+
+		for (i = 0; i < G_N_ELEMENTS(t2_lock_layouts); i++) {
+			if (bytes[6] == t2_lock_layouts[i].version_size) {
+				cookie->layout = &t2_lock_layouts[i];
+				break;
+			}
+		}
+
+		if (!cookie->layout || cookie->cc[2] != cookie->layout->cc_size)
+			return t2_lock_finish(-EOPNOTSUPP, cookie);
+
+		return t2_lock_send(cookie, LOCK_DYNAMIC_READ,
+						cookie->layout->page, NULL);
+
+	case LOCK_META:
+		if (length != READ_SIZE)
+			return t2_lock_finish(-EIO, cookie);
+
+		memcpy(cookie->cc, TAG_DATA_CC(bytes), BLOCK_SIZE);
+		DBG("MakeReadOnly: CC %02x %02x %02x %02x, static locks %02x %02x",
+			cookie->cc[0], cookie->cc[1], cookie->cc[2], cookie->cc[3],
+			bytes[10], bytes[11]);
+		if (cookie->cc[0] != TYPE2_MAGIC ||
+				(cookie->cc[1] >> 4) != 1 ||
+				cookie->cc[2] < TYPE2_DATA_SIZE_48 ||
+				(cookie->cc[3] != TYPE2_READWRITE_ACCESS &&
+				 cookie->cc[3] != TYPE2_NOWRITE_ACCESS))
+			return t2_lock_finish(-EOPNOTSUPP, cookie);
+
+		cookie->static_locked = t2_lock_bits_set(bytes + 10, static_lock + 2);
+
+		/* Refuse a frozen, incomplete static lock configuration. */
+		if (((bytes[10] & 1) && !(bytes[10] & 8)) ||
+		    ((bytes[10] & 2) && ((bytes[10] & 0xf0) != 0xf0 ||
+					(bytes[11] & 3) != 3)) ||
+		    ((bytes[10] & 4) && (bytes[11] & 0xfc) != 0xfc) ||
+		    ((bytes[10] & 8) &&
+				cookie->cc[3] != TYPE2_NOWRITE_ACCESS))
+			return t2_lock_finish(-EACCES, cookie);
+
+		/*
+		 * The standard static layout has 48 NDEF data bytes, all
+		 * covered by the static lock bits. No IC identification
+		 * or dynamic lock command is needed in this case.
+		 */
+		if (cookie->cc[2] == TYPE2_DATA_SIZE_48)
+			goto protect_cc;
+
+		/*
+		 * The standard 144-byte layout is also used by NTAG213.
+		 * Some readers interpret GET_VERSION as MIFARE authentication.
+		 * Check the control TLVs and the lock page before writing.
+		 */
+		if (cookie->cc[2] == t2_lock_layouts[0].cc_size &&
+				t2_default_lock_layout(tag)) {
+			cookie->layout = &t2_lock_layouts[0];
+			cookie->versionless = true;
+			return t2_lock_send(cookie, LOCK_DYNAMIC_READ,
+						cookie->layout->page, NULL);
+		}
+
+		/* Other layouts require explicit IC identification. */
+		{
+			uint8_t cmd = CMD_GET_VERSION;
+
+			cookie->step = LOCK_VERSION;
+			DBG("MakeReadOnly: GET_VERSION");
+			return near_adapter_send(cookie->adapter_idx, &cmd, sizeof(cmd),
+					t2_lock_response, cookie, t2_lock_finish);
+		}
+
+	case LOCK_DYNAMIC_READ:
+	case LOCK_DYNAMIC_VERIFY:
+		if (length != READ_SIZE)
+			return t2_lock_finish(-EIO, cookie);
+
+		/*
+		 * NTAG213's fourth byte always reads as BDh, and the
+		 * unused bits in the preceding lock bytes are reserved.
+		 * Refuse an unfamiliar layout instead of writing to it.
+		 */
+		if (cookie->versionless && (bytes[3] != 0xbd ||
+					(bytes[1] & 0xf0) || (bytes[2] & 0xc0))) {
+			DBG("MakeReadOnly: unrecognised dynamic lock page %02x %02x %02x %02x",
+					bytes[0], bytes[1], bytes[2], bytes[3]);
+			return t2_lock_finish(-EOPNOTSUPP, cookie);
+		}
+
+		if (!t2_lock_bits_set(bytes, cookie->layout->mask)) {
+			if (cookie->step == LOCK_DYNAMIC_VERIFY)
+				return t2_lock_finish(-EIO, cookie);
+
+			/* Each block-lock bit freezes a pair of data lock bits. */
+			for (i = 0; i < 8; i++) {
+				uint8_t mask = (3 << ((i % 4) * 2)) &
+						cookie->layout->mask[i / 4];
+
+				if ((bytes[2] & (1 << i)) &&
+						(bytes[i / 4] & mask) != mask)
+					return t2_lock_finish(-EACCES, cookie);
+			}
+
+			return t2_lock_send(cookie, LOCK_DYNAMIC_WRITE,
+				cookie->layout->page, cookie->layout->mask);
+		}
+
+protect_cc:
+		if (cookie->cc[3] == TYPE2_NOWRITE_ACCESS)
+			return t2_lock_send(cookie, LOCK_CC_VERIFY,
+						CC_BLOCK_START, NULL);
+
+		cookie->cc[3] = TYPE2_NOWRITE_ACCESS;
+		return t2_lock_send(cookie, LOCK_CC_WRITE, CC_BLOCK_START,
+						cookie->cc);
+
+	case LOCK_DYNAMIC_WRITE:
+		return t2_lock_send(cookie, LOCK_DYNAMIC_VERIFY,
+						cookie->layout->page, NULL);
+
+	case LOCK_CC_WRITE:
+		return t2_lock_send(cookie, LOCK_CC_VERIFY, CC_BLOCK_START, NULL);
+
+	case LOCK_CC_VERIFY:
+		if (length != READ_SIZE || memcmp(bytes, cookie->cc, BLOCK_SIZE))
+			return t2_lock_finish(-EIO, cookie);
+
+		/* Even if the next step fails, the CC now says read-only. */
+		near_tag_set_ro(tag, true);
+		if (cookie->static_locked)
+			return t2_lock_finish(0, cookie);
+
+		return t2_lock_send(cookie, LOCK_STATIC_WRITE, STATIC_LOCK_PAGE,
+						static_lock);
+
+	case LOCK_STATIC_WRITE:
+		return t2_lock_send(cookie, LOCK_STATIC_VERIFY, STATIC_LOCK_PAGE,
+						NULL);
+
+	case LOCK_STATIC_VERIFY:
+		if (length != READ_SIZE ||
+				!t2_lock_bits_set(bytes + 2, static_lock + 2))
+			return t2_lock_finish(-EIO, cookie);
+
+		return t2_lock_finish(0, cookie);
+	}
+
+	return t2_lock_finish(-EIO, cookie);
+}
+
+static int nfctype2_make_read_only(uint32_t adapter_idx, uint32_t target_idx,
+					near_tag_io_cb cb)
+{
+	struct t2_lock_cookie *cookie;
+
+	if (near_tag_get_subtype(adapter_idx, target_idx) !=
+					NEAR_TAG_NFC_T2_MIFARE_ULTRALIGHT)
+		return -EOPNOTSUPP;
+
+	cookie = g_try_malloc0(sizeof(*cookie));
+	if (!cookie)
+		return -ENOMEM;
+
+	cookie->adapter_idx = adapter_idx;
+	cookie->target_idx = target_idx;
+	cookie->cb = cb;
+	return t2_lock_send(cookie, LOCK_META, META_BLOCK_START, NULL);
+}
+
 static struct near_tag_driver type2_driver = {
 	.type           = NFC_PROTO_MIFARE,
 	.priority       = NEAR_TAG_PRIORITY_DEFAULT,
@@ -635,6 +976,7 @@ static struct near_tag_driver type2_driver = {
 	.write          = nfctype2_write,
 	.check_presence = nfctype2_check_presence,
 	.format		= nfctype2_format,
+	.make_read_only = nfctype2_make_read_only,
 };
 
 static int nfctype2_init(void)

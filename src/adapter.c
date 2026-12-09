@@ -419,6 +419,7 @@ static gboolean check_presence(gpointer user_data)
 	if (!adapter)
 		return FALSE;
 
+	adapter->presence_timeout = 0;
 	tag = adapter->tag_link;
 	if (!tag)
 		goto out_err;
@@ -495,6 +496,16 @@ void __near_adapter_start_check_presence(uint32_t adapter_idx,
 	adapter->presence_timeout =
 			g_timeout_add_seconds(CHECK_PRESENCE_PERIOD,
 					check_presence, adapter);
+}
+
+bool __near_adapter_tag_ready(uint32_t adapter_idx, uint32_t target_idx)
+{
+	struct near_adapter *adapter;
+
+	adapter = g_hash_table_lookup(adapter_hash, GINT_TO_POINTER(adapter_idx));
+	return adapter && adapter->tag_link &&
+		near_tag_get_target_idx(adapter->tag_link) == target_idx &&
+		adapter->presence_timeout != 0;
 }
 
 void __near_adapter_stop_check_presence(uint32_t adapter_idx,
@@ -1010,6 +1021,7 @@ static gboolean adapter_recv_event(GIOChannel *channel, GIOCondition condition,
 		near_error("Error while reading NFC bytes");
 
 		adapter_flush_rx(adapter, -EIO);
+		__near_adapter_stop_check_presence(adapter->idx, 0);
 
 		near_adapter_disconnect(adapter->idx);
 

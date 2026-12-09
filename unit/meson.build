@@ -45,3 +45,15 @@ test_snep_read = executable('test-snep-read',
 test('test-ndef-parse', test_ndef_parse)
 test('test-ndef-build', test_ndef_build)
 test('test-snep-read',  test_snep_read)
+
+
+# Link only the Type 2 lock path and its mocked transport.
+test_type2_lock = executable('test-type2-lock',
+  'test-type2-lock.c',
+  c_args              : test_c_args + ['-ffunction-sections', '-fdata-sections'],
+  link_args           : ['-Wl,--gc-sections'],
+  include_directories : [top_inc, src_inc],
+  dependencies        : [glib_dep, config_dep],
+  build_by_default    : false,
+)
+test('test-type2-lock', test_type2_lock)

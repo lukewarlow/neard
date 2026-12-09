@@ -82,6 +82,7 @@ struct near_tag {
 		uint8_t num_blks;
 	} t5;
 
+	DBusMessage *lock_msg; /* Pending MakeReadOnly message */
 	DBusMessage *write_msg; /* Pending write message */
 	struct near_ndef_message *write_ndef;
 };
@@ -433,7 +434,7 @@ static DBusMessage *write_ndef(DBusConnection *conn,
 		return __near_error_permission_denied(msg);
 	}
 
-	if (tag->write_msg)
+	if (tag->write_msg || tag->lock_msg)
 		return __near_error_in_progress(msg);
 
 	ndef = __ndef_build_from_message(msg);
@@ -543,6 +544,71 @@ fail:
 	return __near_error_failed(msg, ENOMEM);
 }
 
+static void make_read_only_cb(uint32_t adapter_idx, uint32_t target_idx,
+				int status)
+{
+	struct near_tag *tag = near_tag_get_tag(adapter_idx, target_idx);
+	DBusMessage *msg, *reply;
+
+	if (!tag || !tag->lock_msg)
+		return;
+
+	msg = tag->lock_msg;
+	tag->lock_msg = NULL;
+
+	if (status == 0) {
+		near_tag_set_ro(tag, true);
+		reply = g_dbus_create_reply(msg, DBUS_TYPE_INVALID);
+	} else if (status == -EOPNOTSUPP) {
+		reply = __near_error_not_supported(msg);
+	} else {
+		reply = __near_error_failed(msg, -status);
+	}
+
+	if (reply)
+		g_dbus_send_message(connection, reply);
+	dbus_message_unref(msg);
+
+	__near_adapter_start_check_presence(adapter_idx, target_idx);
+}
+
+static DBusMessage *make_read_only(DBusConnection *conn,
+				DBusMessage *msg, void *data)
+{
+	struct near_tag *tag = data;
+	GSList *list;
+	int err;
+
+	if (tag->write_msg || tag->lock_msg)
+		return __near_error_in_progress(msg);
+
+	for (list = driver_list; list; list = list->next) {
+		struct near_tag_driver *driver = list->data;
+
+		if (driver->type != tag->type)
+			continue;
+
+		if (!driver->make_read_only)
+			return __near_error_not_supported(msg);
+
+		if (!__near_adapter_tag_ready(tag->adapter_idx, tag->target_idx))
+			return __near_error_in_progress(msg);
+
+		tag->lock_msg = dbus_message_ref(msg);
+		__near_adapter_stop_check_presence(tag->adapter_idx,
+						tag->target_idx);
+
+		err = driver->make_read_only(tag->adapter_idx, tag->target_idx,
+						make_read_only_cb);
+		if (err < 0 && tag->lock_msg)
+			make_read_only_cb(tag->adapter_idx, tag->target_idx, err);
+
+		return NULL;
+	}
+
+	return __near_error_not_supported(msg);
+}
+
 static DBusMessage *deactivate_tag(DBusConnection *conn,
 				   DBusMessage *msg, void *data)
 {
@@ -551,6 +617,9 @@ static DBusMessage *deactivate_tag(DBusConnection *conn,
 	int err;
 
 	DBG("deactivating tag %p", conn);
+
+	if (tag->lock_msg)
+		return __near_error_in_progress(msg);
 
 	adapter = __near_adapter_get(tag->adapter_idx);
 	if (!adapter)
@@ -575,6 +644,7 @@ static const GDBusMethodTable tag_methods[] = {
 	{ GDBUS_ASYNC_METHOD("Write", GDBUS_ARGS({"attributes", "a{sv}"}),
 							NULL, write_ndef) },
 	{ GDBUS_METHOD("Deactivate", NULL, NULL, deactivate_tag) },
+	{ GDBUS_ASYNC_METHOD("MakeReadOnly", NULL, NULL, make_read_only) },
 	{ },
 };
 
@@ -971,7 +1041,12 @@ int near_tag_add_records(struct near_tag *tag, GList *records,
 
 void near_tag_set_ro(struct near_tag *tag, bool readonly)
 {
+	if (tag->readonly == readonly)
+		return;
+
 	tag->readonly = readonly;
+	g_dbus_emit_property_changed(connection, tag->path,
+					NFC_TAG_INTERFACE, "ReadOnly");
 }
 
 void near_tag_set_blank(struct near_tag *tag, bool blank)
@@ -1288,6 +1363,12 @@ static void free_tag(gpointer data)
 	struct near_tag *tag = data;
 
 	DBG("tag %p", tag);
+
+	if (tag->lock_msg) {
+		g_dbus_send_message(connection,
+				__near_error_operation_aborted(tag->lock_msg));
+		dbus_message_unref(tag->lock_msg);
+	}
 
 	near_ndef_records_free(tag->records);
 
